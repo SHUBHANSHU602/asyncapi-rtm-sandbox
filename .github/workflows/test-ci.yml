@@ -1,0 +1,25 @@
+name: RTM Test CI
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  rtm-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Simulate CI
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          if [[ "$HEAD_REF" == "rtm-pending" ]]; then
+            sleep 120
+          fi
+
+          if [[ "$HEAD_REF" == "rtm-fail" ]]; then
+            exit 1
+          fi
+
+          echo "CI passed"

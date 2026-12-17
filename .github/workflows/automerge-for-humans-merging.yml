@@ -1,0 +1,138 @@
+# This workflow is centrally managed in https://github.com/asyncapi/.github/
+# Don't make changes to this file in this repo as they will be overwritten with changes made to the same file in above mentioned repo
+
+# Purpose of this workflow is to allow people to merge PR without a need of maintainer doing it. If all checks are in place (including maintainers approval) - JUST MERGE IT!
+name: Automerge For Humans
+
+on:
+  workflow_call:
+    inputs:
+      pull-request:
+        required: true
+        type: number
+      expected-state:
+        required: true
+        type: string
+    secrets:
+      GH_TOKEN:
+        required: true
+
+permissions: {}
+
+jobs:
+  automerge-for-humans:
+    name: Automerge PRs labeled with ready-to-merge
+    permissions:
+      contents: read # required for PR commit metadata reads
+      pull-requests: read # required to read pull request details in github-script steps
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get PR authors
+        id: authors
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            // Get paginated list of all commits in the PR
+            try {
+              const commitOpts = github.rest.pulls.listCommits.endpoint.merge({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: context.issue.number
+              });
+
+              const commits = await github.paginate(commitOpts);
+
+              if (commits.length === 0) {
+                core.setFailed('No commits found in the PR');
+                return '';
+              }
+
+              // Get unique authors from the commits list
+              const authors = commits.reduce((acc, commit) => {
+                const username = commit.author?.login || commit.commit.author?.name;
+                if (username && !acc[username]) {
+                  acc[username] = {
+                    name: commit.commit.author?.name,
+                    email: commit.commit.author?.email,
+                  }
+                }
+
+                return acc;
+              }, {});
+
+              return authors;
+            } catch (error) {
+              core.setFailed(error.message);
+              return [];
+            }
+
+      - name: Create commit message
+        id: create-commit-message
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          AUTHORS_JSON: ${{ steps.authors.outputs.result }}
+        with:
+          script: |
+            const authors = JSON.parse(process.env.AUTHORS_JSON);
+
+            if (Object.keys(authors).length === 0) {
+              core.setFailed('No authors found in the PR');
+              return '';
+            }
+
+            // Create a string of the form "Co-authored-by: Name <email>"
+            // ref: https://docs.github.com/en/pull-requests/committing-changes-to-your-project/creating-and-editing-commits/creating-a-commit-with-multiple-authors
+            const coAuthors = Object.values(authors).map(author => {
+              return `Co-authored-by: ${author.name} <${author.email}>`;
+            }).join('\n');
+
+            core.debug(coAuthors);;
+
+            return coAuthors;
+
+      - name: Revalidate PR before handing off to automerge
+        id: validate
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ inputs.pull-request }}
+          EXPECTED_STATE: ${{ inputs.expected-state }}
+        with:
+          github-token: ${{ secrets.GH_TOKEN }}
+          script: |
+            core.setOutput('eligible', 'false');
+            const prNumber = Number(process.env.PR_NUMBER);
+            if (!Number.isSafeInteger(prNumber) || prNumber <= 0 ||
+                prNumber !== context.issue.number) return;
+
+            const { data: pull } = await github.rest.pulls.get({
+              ...context.repo,
+              pull_number: prNumber
+            });
+            const excludedAuthors = ['asyncapi-bot', 'dependabot[bot]', 'dependabot-preview[bot]'];
+            const labels = pull.labels.map(label => label.name);
+            if (pull.state !== 'open' || pull.draft || excludedAuthors.includes(pull.user.login) ||
+                !labels.includes('ready-to-merge') || labels.includes('do-not-merge')) return;
+
+            const prState = require('node:crypto').createHash('sha256')
+              .update(JSON.stringify([pull.head.sha, pull.base.ref, pull.title, pull.body]))
+              .digest('hex');
+            if (prState !== process.env.EXPECTED_STATE) {
+              core.warning('PR changed after /rtm was processed; request /rtm again.');
+              return;
+            }
+            core.setOutput('eligible', 'true');
+
+      - name: Automerge PR
+        if: steps.validate.outputs.eligible == 'true'
+        uses: pascalgn/automerge-action@7961b8b5eec56cc088c140b56d864285eabd3f67 # v0.16.4
+        env:
+          GITHUB_TOKEN: "${{ secrets.GH_TOKEN }}"
+          # issue_comment does not include a pull_request object.
+          PULL_REQUEST: "${{ inputs.pull-request }}"
+          MERGE_LABELS: "!do-not-merge,ready-to-merge"
+          MERGE_METHOD: "squash"
+          # Using the output of the previous step (`Co-authored-by: ...` lines) as commit description.
+          # Important to keep 2 empty lines as https://docs.github.com/en/pull-requests/committing-changes-to-your-project/creating-and-editing-commits/creating-a-commit-with-multiple-authors#creating-co-authored-commits-on-the-command-line mentions
+          MERGE_COMMIT_MESSAGE: "{pullRequest.title} (#{pullRequest.number})\n\n\n${{ fromJSON(steps.create-commit-message.outputs.result) }}"
+          MERGE_RETRIES: "20"
+          MERGE_RETRY_SLEEP: "30000"
