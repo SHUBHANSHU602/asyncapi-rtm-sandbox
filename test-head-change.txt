@@ -1,0 +1,2 @@
+Initial contribution - commit A
+New changes after RTM - commit B
